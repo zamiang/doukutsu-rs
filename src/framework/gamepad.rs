@@ -228,6 +228,10 @@ impl GamepadData {
         self.controller_type.get_name().to_owned()
     }
 
+    pub fn instance_id(&self) -> u32 {
+        self.controller.instance_id()
+    }
+
     pub fn set_rumble(&mut self, state: &SharedGameState, low_freq: u16, hi_freq: u16, ticks: u32) -> GameResult {
         let duration_ms = (ticks as f32 / state.settings.timing_mode.get_tps() as f32 * 1000.0) as u32;
         self.controller.set_rumble(low_freq, hi_freq, duration_ms)

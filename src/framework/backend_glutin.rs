@@ -22,6 +22,10 @@ use crate::framework::filesystem;
 use crate::framework::gl;
 use crate::framework::keyboard::ScanCode;
 use crate::framework::render_opengl::{GLContext, OpenGLRenderer};
+#[cfg(target_os = "android")]
+use crate::framework::gamepad::{self, Axis, Button};
+#[cfg(target_os = "android")]
+use crate::framework::gamepad_android::AndroidGamepadManager;
 use crate::game::Game;
 use crate::game::GAME_SUSPENDED;
 use crate::input::touch_controls::TouchPoint;
@@ -163,6 +167,72 @@ fn get_insets() -> GameResult<(f32, f32, f32, f32)> {
     }
 }
 
+#[cfg(target_os = "android")]
+fn update_android_gamepads(manager: &mut AndroidGamepadManager, ctx: &mut Context) {
+    // Update Paddleboat state
+    manager.update();
+
+    let current_ids = manager.get_gamepad_ids();
+    let existing_ids: Vec<u32> = ctx.gamepad_context.get_gamepads()
+        .iter()
+        .map(|g| g.instance_id())
+        .collect();
+
+    // Add newly connected gamepads
+    for &id in &current_ids {
+        if !existing_ids.contains(&id) {
+            if let Some(gp) = manager.get_gamepad(id) {
+                gamepad::add_gamepad(ctx, gp, 0.3);
+                log::info!("Android gamepad connected: id={}", id);
+            }
+        }
+    }
+
+    // Remove disconnected gamepads
+    for id in &existing_ids {
+        if !current_ids.contains(id) {
+            gamepad::remove_gamepad(ctx, *id);
+            log::info!("Android gamepad disconnected: id={}", id);
+        }
+    }
+
+    // Update button and axis state for each connected gamepad
+    for &id in &current_ids {
+        // Update buttons
+        for button in [
+            Button::South,
+            Button::East,
+            Button::West,
+            Button::North,
+            Button::Back,
+            Button::Start,
+            Button::Guide,
+            Button::LeftStick,
+            Button::RightStick,
+            Button::LeftShoulder,
+            Button::RightShoulder,
+            Button::DPadUp,
+            Button::DPadDown,
+            Button::DPadLeft,
+            Button::DPadRight,
+        ] {
+            let pressed = manager.get_button_pressed(id, button);
+            ctx.gamepad_context.set_button(id, button, pressed);
+        }
+
+        // Update axes
+        ctx.gamepad_context.set_axis_value(id, Axis::LeftX, manager.get_axis_value(id, Axis::LeftX) as f64);
+        ctx.gamepad_context.set_axis_value(id, Axis::LeftY, manager.get_axis_value(id, Axis::LeftY) as f64);
+        ctx.gamepad_context.set_axis_value(id, Axis::RightX, manager.get_axis_value(id, Axis::RightX) as f64);
+        ctx.gamepad_context.set_axis_value(id, Axis::RightY, manager.get_axis_value(id, Axis::RightY) as f64);
+        ctx.gamepad_context.set_axis_value(id, Axis::TriggerLeft, manager.get_axis_value(id, Axis::TriggerLeft) as f64);
+        ctx.gamepad_context.set_axis_value(id, Axis::TriggerRight, manager.get_axis_value(id, Axis::TriggerRight) as f64);
+
+        // Apply deadzone and update internal axis state
+        ctx.gamepad_context.update_axes(id);
+    }
+}
+
 fn get_scaled_size(width: u32, height: u32) -> (f32, f32) {
     let scaled_height = ((height / 480).max(1) * 480) as f32;
     let scaled_width = (width as f32 * (scaled_height as f32 / height as f32)).floor();
@@ -186,6 +256,19 @@ impl BackendEventLoop for GlutinEventLoop {
         // it won't ever return
         let (game, ctx): (&'static mut Game, &'static mut Context) =
             unsafe { (std::mem::transmute(game), std::mem::transmute(ctx)) };
+
+        // Initialize Android gamepad manager (Paddleboat)
+        #[cfg(target_os = "android")]
+        let mut gamepad_manager = match AndroidGamepadManager::new() {
+            Ok(mgr) => {
+                log::info!("Paddleboat gamepad manager initialized");
+                Some(mgr)
+            }
+            Err(e) => {
+                log::error!("Failed to initialize Paddleboat: {}", e);
+                None
+            }
+        };
 
         event_loop.run(move |event, _, control_flow| {
             *control_flow = ControlFlow::Wait;
@@ -331,6 +414,12 @@ impl BackendEventLoop for GlutinEventLoop {
                             window.window().set_fullscreen(fullscreen_type);
                             window.window().set_cursor_visible(cursor_visible);
                         }
+                    }
+
+                    // Update Android gamepad state before game update
+                    #[cfg(target_os = "android")]
+                    if let Some(ref mut mgr) = gamepad_manager {
+                        update_android_gamepads(mgr, ctx);
                     }
 
                     game.update(ctx).unwrap();
