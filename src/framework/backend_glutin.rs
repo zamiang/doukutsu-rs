@@ -168,11 +168,20 @@ fn get_insets() -> GameResult<(f32, f32, f32, f32)> {
 }
 
 #[cfg(target_os = "android")]
+static GAMEPAD_DEBUG_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
 fn update_android_gamepads(manager: &mut AndroidGamepadManager, ctx: &mut Context) {
     // Update Paddleboat state
     manager.update();
 
     let current_ids = manager.get_gamepad_ids();
+
+    // Log debug info once
+    if !GAMEPAD_DEBUG_LOGGED.load(std::sync::atomic::Ordering::Relaxed) {
+        log::error!("=== GAMEPAD DEBUG: update called, detected {} controllers: {:?} ===", current_ids.len(), current_ids);
+        GAMEPAD_DEBUG_LOGGED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let existing_ids: Vec<u32> = ctx.gamepad_context.get_gamepads()
         .iter()
         .map(|g| g.instance_id())
@@ -183,7 +192,7 @@ fn update_android_gamepads(manager: &mut AndroidGamepadManager, ctx: &mut Contex
         if !existing_ids.contains(&id) {
             if let Some(gp) = manager.get_gamepad(id) {
                 gamepad::add_gamepad(ctx, gp, 0.3);
-                log::info!("Android gamepad connected: id={}", id);
+                log::error!("=== GAMEPAD DEBUG: Android gamepad connected: id={} ===", id);
             }
         }
     }
@@ -192,7 +201,7 @@ fn update_android_gamepads(manager: &mut AndroidGamepadManager, ctx: &mut Contex
     for id in &existing_ids {
         if !current_ids.contains(id) {
             gamepad::remove_gamepad(ctx, *id);
-            log::info!("Android gamepad disconnected: id={}", id);
+            log::error!("=== GAMEPAD DEBUG: Android gamepad disconnected: id={} ===", id);
         }
     }
 
@@ -217,6 +226,9 @@ fn update_android_gamepads(manager: &mut AndroidGamepadManager, ctx: &mut Contex
             Button::DPadRight,
         ] {
             let pressed = manager.get_button_pressed(id, button);
+            if pressed {
+                log::error!("=== GAMEPAD DEBUG: Button {:?} pressed on controller {} ===", button, id);
+            }
             ctx.gamepad_context.set_button(id, button, pressed);
         }
 
@@ -242,6 +254,7 @@ fn get_scaled_size(width: u32, height: u32) -> (f32, f32) {
 
 impl BackendEventLoop for GlutinEventLoop {
     fn run(&mut self, game: &mut Game, ctx: &mut Context) {
+        log::error!("=== BACKEND_GLUTIN: run() method entered ===");
         let event_loop = EventLoop::new();
         let state_ref = unsafe { &mut *game.state.get() };
         let window: &'static mut WindowedContext<PossiblyCurrent> =
@@ -259,14 +272,17 @@ impl BackendEventLoop for GlutinEventLoop {
 
         // Initialize Android gamepad manager (Paddleboat)
         #[cfg(target_os = "android")]
-        let mut gamepad_manager = match AndroidGamepadManager::new() {
-            Ok(mgr) => {
-                log::info!("Paddleboat gamepad manager initialized");
-                Some(mgr)
-            }
-            Err(e) => {
-                log::error!("Failed to initialize Paddleboat: {}", e);
-                None
+        let mut gamepad_manager = {
+            log::error!("=== GAMEPAD DEBUG: Attempting to initialize Paddleboat ===");
+            match AndroidGamepadManager::new() {
+                Ok(mgr) => {
+                    log::error!("=== GAMEPAD DEBUG: Paddleboat initialized successfully ===");
+                    Some(mgr)
+                }
+                Err(e) => {
+                    log::error!("=== GAMEPAD DEBUG: Paddleboat init FAILED: {} ===", e);
+                    None
+                }
             }
         };
 

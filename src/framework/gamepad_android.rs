@@ -667,6 +667,10 @@ impl AndroidGamepadManager {
 
             paddleboat_error_to_game_error(Paddleboat_init(jni_env, activity))?;
 
+            // Call onStart to properly initialize lifecycle state
+            // This helps with controllers that were already connected before init
+            Paddleboat_onStart(jni_env);
+
             Ok(Self {
                 inner: AndroidGamepadManagerInner { vm, gamepads: HashMap::new(), connected_gamepads: HashMap::new() },
             })
@@ -678,9 +682,44 @@ impl AndroidGamepadManager {
     }
 
     pub fn update(&mut self) {
+        static UPDATE_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static LOGGED_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+        // First, process any pending input events and forward them to Paddleboat
+        static INPUT_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        match ndk_glue::input_queue().as_ref() {
+            Some(input_queue) => {
+                let mut event_count = 0u32;
+                while let Ok(Some(event)) = input_queue.get_event() {
+                    event_count += 1;
+                    // Forward the event to Paddleboat
+                    let event_ptr = event.ptr().as_ptr();
+                    let handled = unsafe { Paddleboat_processInputEvent(event_ptr) != 0 };
+                    // Finish the event - mark as handled if Paddleboat consumed it
+                    let _ = input_queue.finish_event(event, handled);
+                }
+                if event_count > 0 && !INPUT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::error!("=== PADDLEBOAT DEBUG: Processed {} input events ===", event_count);
+                }
+            }
+            None => {
+                if !INPUT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::error!("=== PADDLEBOAT DEBUG: No input queue available ===");
+                }
+            }
+        }
+
         unsafe {
-            if let Ok(jni_env) = self.inner.vm.get_env() {
-                Paddleboat_update(jni_env);
+            match self.inner.vm.get_env() {
+                Ok(jni_env) => {
+                    Paddleboat_update(jni_env);
+                }
+                Err(e) => {
+                    static WARN_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARN_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        log::error!("=== PADDLEBOAT DEBUG: Failed to get JNI env: {:?} ===", e);
+                    }
+                }
             }
         }
 
@@ -690,33 +729,60 @@ impl AndroidGamepadManager {
 
             unsafe {
                 let controller_status = Paddleboat_getControllerStatus(controller_index);
+
+                // Log controller status periodically for index 0
+                if controller_index == 0 {
+                    static STATUS_LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let count = STATUS_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if count % 60 == 0 {
+                        log::error!("=== PADDLEBOAT DEBUG: frame={} Controller 0 status={:?} ===", count, controller_status);
+                    }
+                }
                 match controller_status {
                     Paddleboat_ControllerStatus::PADDLEBOAT_CONTROLLER_JUST_CONNECTED => {
-                        self.handle_controller_connected(controller_index);
+                        // Only add if not already in the hashmap
+                        if !self.inner.gamepads.contains_key(&controller_index) {
+                            self.handle_controller_connected(controller_index);
+                        }
+                        // Fall through to update data
                     }
                     Paddleboat_ControllerStatus::PADDLEBOAT_CONTROLLER_JUST_DISCONNECTED => {
                         self.handle_controller_disconnected(controller_index);
                     }
-                    Paddleboat_ControllerStatus::PADDLEBOAT_CONTROLLER_ACTIVE => {
-                        // Update controller data for active controllers
-                        if let Some(gamepad_data) = self.inner.gamepads.get_mut(&controller_index) {
-                            use std::mem::MaybeUninit;
+                    _ => {}
+                }
 
-                            // Zeroed uninitialized controller data, Paddleboat will fill it in
-                            let mut controller_data_uninit: MaybeUninit<Paddleboat_Controller_Data> =
-                                MaybeUninit::zeroed();
-                            let controller_data_ptr = controller_data_uninit.as_mut_ptr();
+                // Update controller data for any connected controller (JUST_CONNECTED or ACTIVE)
+                if controller_status == Paddleboat_ControllerStatus::PADDLEBOAT_CONTROLLER_JUST_CONNECTED
+                    || controller_status == Paddleboat_ControllerStatus::PADDLEBOAT_CONTROLLER_ACTIVE
+                {
+                    if let Some(gamepad_data) = self.inner.gamepads.get_mut(&controller_index) {
+                        use std::mem::MaybeUninit;
 
-                            if Paddleboat_getControllerData(controller_index, controller_data_ptr)
-                                == Paddleboat_ErrorCode::PADDLEBOAT_NO_ERROR
-                            {
-                                // Safe because Paddleboat_getControllerData initialized the struct
-                                let controller_data = controller_data_uninit.assume_init();
-                                gamepad_data.data = controller_data;
+                        // Zeroed uninitialized controller data, Paddleboat will fill it in
+                        let mut controller_data_uninit: MaybeUninit<Paddleboat_Controller_Data> =
+                            MaybeUninit::zeroed();
+                        let controller_data_ptr = controller_data_uninit.as_mut_ptr();
+
+                        if Paddleboat_getControllerData(controller_index, controller_data_ptr)
+                            == Paddleboat_ErrorCode::PADDLEBOAT_NO_ERROR
+                        {
+                            // Safe because Paddleboat_getControllerData initialized the struct
+                            let controller_data = controller_data_uninit.assume_init();
+
+                            // Debug: Log controller data periodically
+                            let count = UPDATE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if count % 120 == 0 {
+                                log::error!("=== PADDLEBOAT DEBUG: frame={} buttons={:032b} left=({:.2},{:.2}) ===",
+                                    count,
+                                    controller_data.buttonsDown,
+                                    controller_data.leftStick.stickX,
+                                    controller_data.leftStick.stickY);
                             }
+
+                            gamepad_data.data = controller_data;
                         }
                     }
-                    _ => {}
                 }
             }
         }
@@ -852,6 +918,6 @@ impl BackendGamepad for AndroidGamepad {
     }
 
     fn instance_id(&self) -> u32 {
-        self.instance_id
+        self.controller_index as u32
     }
 }
